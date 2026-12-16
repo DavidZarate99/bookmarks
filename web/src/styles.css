@@ -108,6 +108,7 @@ p {
 
 .bookmarks {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
 }
 
@@ -132,6 +133,7 @@ p {
 
 .add-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -143,6 +145,7 @@ p {
 
 .field {
   display: grid;
+  min-width: 0;
   gap: 6px;
   align-content: start;
 }
@@ -560,7 +563,7 @@ a:focus-visible {
   }
 
   .fields {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .button-primary {
