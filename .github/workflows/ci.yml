@@ -25,13 +25,111 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Typecheck server
+        id: typecheck_server
         run: npm exec -w server -- tsc --noEmit
       - name: Typecheck and build web
+        id: build_web
         run: npm run build -w web
+      # Same command as `npm run test:server`, called directly so the flags after `--` reach Vitest.
+      # Paths are relative to the workspace. Naming a reporter turns off Vitest's defaults, so the
+      # console and GitHub annotation reporters are listed too.
       - name: Test server
-        run: npm run test:server
+        id: test_server
+        run: >-
+          npm test -w server --
+          --reporter=default
+          --reporter=github-actions
+          --reporter=junit
+          --outputFile.junit=../reports/results/junit-server.xml
       - name: Test web
-        run: npm run test:web
+        id: test_web
+        run: >-
+          npm test -w web --
+          --reporter=default
+          --reporter=github-actions
+          --reporter=junit
+          --outputFile.junit=../reports/results/junit-web.xml
+      - name: Upload unit test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: unit-test-results
+          path: |
+            reports/results/junit-server.xml
+            reports/results/junit-web.xml
+          if-no-files-found: warn
+          retention-days: 14
+      # always(), so a cancelled run still reports which steps were cancelled.
+      - name: Checks summary
+        if: ${{ always() }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TYPECHECK_SERVER: ${{ steps.typecheck_server.outcome }}
+          BUILD_WEB: ${{ steps.build_web.outcome }}
+          TEST_SERVER: ${{ steps.test_server.outcome }}
+          TEST_WEB: ${{ steps.test_web.outcome }}
+        run: |
+          node <<'EOF'
+          const { appendFileSync, readFileSync } = require("node:fs");
+          const env = process.env;
+          const KEYS = ["tests", "failures", "errors", "skipped"];
+          const ICONS = { success: "✅", failure: "❌", skipped: "⏭️", cancelled: "🚫" };
+          const status = (o) => (ICONS[o] ? `${ICONS[o]} ${o}` : "not available");
+
+          // Adds up the <testsuite> elements only: the <testsuites> root repeats their totals.
+          // Returns null when the report is missing, incomplete or inconsistent.
+          function readJunit(file) {
+            try {
+              const xml = readFileSync(file, "utf8");
+              if (!xml.trimEnd().endsWith("</testsuites>")) throw new Error("incomplete report");
+              const count = (tag, key) => {
+                const match = tag.match(new RegExp(`\\s${key}="(\\d+)"`));
+                if (!match) throw new Error(`missing attribute "${key}"`);
+                return Number(match[1]);
+              };
+              const suites = xml.match(/<testsuite\s[^>]*>/g) ?? [];
+              const totals = Object.fromEntries(
+                KEYS.map((key) => [key, suites.reduce((sum, tag) => sum + count(tag, key), 0)]),
+              );
+              const root = xml.match(/<testsuites\s[^>]*>/)?.[0] ?? "";
+              if (count(root, "tests") !== totals.tests) throw new Error("totals do not match");
+              return totals;
+            } catch (err) {
+              console.log(`${file}: ${err.message}`);
+              return null;
+            }
+          }
+
+          const server = readJunit("reports/results/junit-server.xml");
+          const web = readJunit("reports/results/junit-web.xml");
+          const total =
+            server && web && Object.fromEntries(KEYS.map((key) => [key, server[key] + web[key]]));
+          const row = (name, data) =>
+            `| ${name} | ${KEYS.map((key) => (data ? data[key] : "not available")).join(" | ")} |`;
+
+          appendFileSync(env.GITHUB_STEP_SUMMARY, [
+            "## Checks",
+            "",
+            `- **Pull Request:** #${env.PR_NUMBER}`,
+            `- **Commit SHA:** \`${env.HEAD_SHA}\` (tested as merge commit \`${env.GITHUB_SHA}\`)`,
+            `- **Execution ID:** ${env.GITHUB_RUN_ID} (attempt ${env.GITHUB_RUN_ATTEMPT})`,
+            "",
+            "| Validation | Status |",
+            "|---|---|",
+            `| Backend type-check | ${status(env.TYPECHECK_SERVER)} |`,
+            `| Frontend build | ${status(env.BUILD_WEB)} |`,
+            `| Backend tests | ${status(env.TEST_SERVER)} |`,
+            `| Frontend tests | ${status(env.TEST_WEB)} |`,
+            "",
+            "| JUnit report | Tests | Failures | Errors | Skipped |",
+            "|---|---:|---:|---:|---:|",
+            row("Backend", server),
+            row("Frontend", web),
+            row("**Total**", total),
+            "",
+          ].join("\n"));
+          EOF
 
   e2e:
     needs: checks
@@ -49,6 +147,7 @@ jobs:
       - name: Install Chromium and system dependencies
         run: npm run e2e:install -- --with-deps
       - name: Run E2E
+        id: run_e2e
         run: npm run test:e2e
       - name: Upload Playwright results
         if: ${{ !cancelled() }}
@@ -61,3 +160,41 @@ jobs:
             reports/results/
           if-no-files-found: ignore
           retention-days: 7
+      - name: E2E summary
+        if: ${{ !cancelled() }}
+        env:
+          RUN_E2E: ${{ steps.run_e2e.outcome }}
+        run: |
+          node <<'EOF'
+          const { appendFileSync, readFileSync } = require("node:fs");
+          const env = process.env;
+          const KEYS = ["expected", "unexpected", "flaky", "skipped"];
+          const ICONS = { success: "✅", failure: "❌", skipped: "⏭️", cancelled: "🚫" };
+          const status = (o) => (ICONS[o] ? `${ICONS[o]} ${o}` : "not available");
+          const file = "reports/results/playwright.json";
+
+          let stats = null;
+          let globalErrors = "not available";
+          try {
+            const report = JSON.parse(readFileSync(file, "utf8"));
+            if (!KEYS.every((key) => Number.isInteger(report.stats?.[key]))) {
+              throw new Error("missing stats");
+            }
+            stats = report.stats;
+            // Errors outside any test, such as a web server that didn't start.
+            if (Array.isArray(report.errors)) globalErrors = report.errors.length;
+          } catch (err) {
+            console.log(`${file}: ${err.message}`);
+          }
+
+          appendFileSync(env.GITHUB_STEP_SUMMARY, [
+            "## E2E",
+            "",
+            `**Playwright tests:** ${status(env.RUN_E2E)}`,
+            "",
+            "| Expected | Unexpected | Flaky | Skipped | Errors outside tests |",
+            "|---:|---:|---:|---:|---:|",
+            `| ${KEYS.map((key) => (stats ? stats[key] : "not available")).join(" | ")} | ${globalErrors} |`,
+            "",
+          ].join("\n"));
+          EOF
